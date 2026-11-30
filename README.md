@@ -57,11 +57,12 @@ Un umbral de 0 desactiva esta capa. Cuando la volatilidad baja del umbral, el EA
 
 - Al iniciar, el EA toma el balance de la cuenta como capital base y calcula el objetivo: `capital base x InpTargetProfitPercent / 100`.
 - El beneficio del ciclo suma las operaciones cerradas desde el inicio del ciclo (ganancia, swap y comisión) más las posiciones abiertas actuales, filtrando por símbolo y Magic Number.
-- Al alcanzar el objetivo, el EA cierra todas las posiciones, elimina las órdenes pendientes, toma el equity actual como nuevo capital base, recalcula el objetivo y reinicia el cronómetro del ciclo. Muestra el resultado en el gráfico y en el registro de Expertos.
-- El estado del ciclo se guarda en variables globales del terminal, por lo que sobrevive a reinicios:
-  - `Grid_<MagicNumber>_InitCap`
-  - `Grid_<MagicNumber>_TargetUSD`
-  - `Grid_<MagicNumber>_StartTime`
+- Al alcanzar el objetivo, el EA cierra todas las posiciones, elimina las órdenes pendientes, toma el equity actual como nuevo capital base, recalcula el objetivo y reinicia el cronómetro del ciclo. Muestra el resultado en el gráfico y en el registro de Expertos, en la divisa de la cuenta.
+- Si `InpStopAfterCycle` está activo, el EA cierra todo, borra el estado guardado y se pone en pausa. Esto permite retirar fondos: al volver a adjuntar el EA al gráfico, toma el balance actual como nuevo capital base.
+- El estado del ciclo se guarda en variables globales del terminal, por lo que sobrevive a reinicios. Cada símbolo tiene su propio estado:
+  - `Grid_<MagicNumber>_<Símbolo>_InitCap`
+  - `Grid_<MagicNumber>_<Símbolo>_TargetUSD`
+  - `Grid_<MagicNumber>_<Símbolo>_StartTime`
 
 ### 6. Volumen dinámico
 
@@ -99,7 +100,7 @@ Mientras la protección está activa, el EA no coloca nuevas órdenes de grilla.
 | Parámetro | Valor por defecto | Descripción |
 |---|---|---|
 | `InpTargetProfitPercent` | 5.0 | Objetivo de beneficio por ciclo, como porcentaje del capital base. |
-| `InpStopAfterCycle` | false | Pensado para pausar el EA al terminar un ciclo. Ver "Limitaciones conocidas". |
+| `InpStopAfterCycle` | false | Pausa el EA al terminar cada ciclo, por ejemplo para retirar fondos. |
 
 ### Dynamic Lot Sizing
 
@@ -122,14 +123,11 @@ Mientras la protección está activa, el EA no coloca nuevas órdenes de grilla.
 
 - **Unidades de precio:** `InpDistance` e `InpTrailingStop` se expresan en el precio del instrumento, no en pips ni puntos. Un valor de 10 es razonable en oro o índices, pero excesivo en pares de divisas como EURUSD. Ajústelos al símbolo.
 - **Umbral del Breaker:** el valor 35 está pensado para ADX. Si cambia a ATR, reemplácelo por un valor en unidades de precio acorde al instrumento.
-- **Instancias múltiples:** use un Magic Number distinto para cada gráfico.
-- **Reinicio manual del ciclo:** como el capital base, el objetivo y la fecha de inicio quedan guardados, cambiar `InpTargetProfitPercent` no afecta al ciclo en curso. Para empezar desde cero, cierre las operaciones y elimine las variables globales `Grid_<MagicNumber>_*` desde el menú Herramientas > Variables globales (F3).
+- **Instancias múltiples:** cada símbolo guarda su propio estado de ciclo, pero conviene usar un Magic Number distinto por gráfico para separar también las operaciones.
+- **Reinicio manual del ciclo:** como el capital base, el objetivo y la fecha de inicio quedan guardados, cambiar `InpTargetProfitPercent` no afecta al ciclo en curso. Para empezar desde cero, cierre las operaciones y elimine las variables globales `Grid_<MagicNumber>_<Símbolo>_*` desde el menú Herramientas > Variables globales (F3).
 
 ## Limitaciones conocidas
 
-- `InpStopAfterCycle` está declarado pero no tiene efecto en la versión actual: el código nunca pone el EA en pausa, por lo que tras cada ciclo continúa operando.
-- El mensaje de fin de ciclo muestra la unidad "USD" de forma fija, aunque la cuenta esté en otra divisa.
-- Las variables globales del ciclo se identifican solo por Magic Number. Dos gráficos con el mismo Magic Number en símbolos distintos compartirían capital base y objetivo.
 - Las variables globales de MetaTrader se eliminan tras 4 semanas sin uso. Si el EA permanece detenido más tiempo, el ciclo se reiniciará con los valores actuales de la cuenta.
 - El EA no coloca Stop Loss fijo. La protección depende del Trailing Stop, del control de desequilibrio y del objetivo por ciclo.
 
