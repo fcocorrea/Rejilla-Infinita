@@ -1,576 +1,701 @@
 //+------------------------------------------------------------------+
-//|                                                 ScalpingGrid.mq5 |
-//|                        Scalping Grid Expert Advisor              |
-//|              Infinite equidistant grid with ATR filter,          |
-//|                 hedging imbalance guard, and trailing stop.      |
-//|              + Dynamic Risk Mitigation Module                    |
+//|                                              RejillaInfinita.mq5 |
 //+------------------------------------------------------------------+
-#property copyright "ScalpingGrid EA"
+#property copyright "Quant Trader"
 #property link      ""
-#property version   "1.10"
-#property strict
+#property version   "1.00"
 
 #include <Trade\Trade.mqh>
+#include <Trade\SymbolInfo.mqh>
+#include <Trade\PositionInfo.mqh>
+#include <Trade\OrderInfo.mqh>
+
+enum ENUM_SAFETY_INDICATOR
+  {
+   SAFETY_ADX = 0,  // ADX  – Fuerza de tendencia (valor absoluto 0-100)
+   SAFETY_ATR = 1,  // ATR  – Volatilidad real  (unidades de precio)
+  };
+
+//--- Grid Settings ---
+input group           "== Grid Settings =="
+input double          InpDistance       = 10;          // Distancia entre niveles (unidades de precio)
+input double          InpTrailingStop   = 4;           // Trailing Stop (unidades de precio, 0 = desactivado)
+input ulong           InpMagicNumber    = 12345678;       // Magic Number del EA
+
+//--- Equity Management ---
+input group           "== Equity Management =="
+input double          InpTargetProfitPercent = 5.0;     // Objetivo de beneficio (% sobre capital inicial)
+input bool            InpStopAfterCycle      = false;   // Pausar EA al terminar ciclo (para retiros)
+
+//--- Dynamic Lot Sizing ---
+input group           "== Dynamic Lot Sizing =="
+input double          InpMinVolume      = 0.1;         // Volumen mínimo / base (lotes)
+input double          InpDynamicDivisor = 100;          // Divisor dinámico X (0 = volumen fijo)
+
+//--- Safety Layers ---
+input group           "== Safety Layers =="
+input int                   InpMaxImbalance        = 3;            // Límite de desequilibrio de posiciones
+input int                   InpTPImbalance         = 3;            // Umbral de protección de cobertura
+input ENUM_SAFETY_INDICATOR InpSafetyIndicator     = SAFETY_ADX;   // Indicador del Volatility Breaker
+input double                InpVolatilityThreshold = 35;           // Umbral del Volatility Breaker (ADX: 0-100 | ATR: unidades de precio)
+input bool                  InpGapProtection       = false;        // Proteger contra Gaps de mercado
+
+//--- Global Variables ---
+CTrade         m_trade;
+CSymbolInfo    m_symbol;
+CPositionInfo  m_position;
+COrderInfo     m_order;
+
+double g_initial_capital = 0;      
+double g_target_profit_usd = 0;    
+datetime g_cycle_start_time = 0; // Cronómetro del ciclo
+
+int            h_adx = INVALID_HANDLE;
+int            h_atr = INVALID_HANDLE;
+bool           g_ea_paused = false;
 
 //+------------------------------------------------------------------+
-//| Enumeración para seleccionar el tipo de orden de la grilla       |
-//+------------------------------------------------------------------+
-enum ENUM_ORDER_GRID_TYPE
-{
-   GRID_LIMIT = 0,  // Limit (Buy Limit / Sell Limit)
-   GRID_STOP  = 1   // Stop  (Buy Stop  / Sell Stop)
-};
-
-//+------------------------------------------------------------------+
-//| Parámetros de entrada (Inputs)                                   |
-//+------------------------------------------------------------------+
-// --- Grid ---
-input double              inpDistance      = 100;        // Distancia entre niveles de grilla (precio)
-input ENUM_ORDER_GRID_TYPE inpOrderType    = GRID_LIMIT; // Tipo de orden: Limit o Stop
-input double              inpVolume        = 0.01;       // Volumen por operación (lotes)
-input ulong               inpMagicNum      = 123456;     // Magic Number del EA
-
-// --- Take Profit / Stop Loss ---
-input double              inpTP            = 100;        // Take Profit en unidades de precio (0 = desactivado)
-input double              inpSL            = 50;         // Stop Loss en unidades de precio (0 = modo cobertura)
-
-// --- Hedging Imbalance Guard ---
-input int                 inpMaxImbalance  = 2;          // Desequilibrio máximo compras/ventas
-
-// --- Trailing Stop ---
-input double              inpTrailingStop  = 50;         // Trailing Stop en unidades de precio (0 = desactivado)
-input double              inpTrailingStep  = 50;         // Paso mínimo del Trailing Stop
-
-// --- Filtro ATR ---
-input int                 inpATRPeriod     = 14;         // Período del ATR
-input double              inpMinATR        = 0.0;        // ATR mínimo (≤ elimina órdenes pendientes)
-input double              inpMaxATR        = 0.0;        // ATR máximo (≥ elimina órdenes pendientes)
-
-// --- Grid Depth ---
-input int                 inpGridLevels    = 10;         // Cantidad de niveles por lado de la grilla
-
-//+------------------------------------------------------------------+
-//| Variables globales                                               |
-//+------------------------------------------------------------------+
-CTrade   g_trade;          // Objeto de operaciones
-int      g_atrHandle;      // Handle del indicador ATR
-double   g_atrBuffer[];    // Buffer ATR
-double   g_tickSize;       // Tamaño mínimo de tick
-int      g_digits;         // Dígitos del símbolo
-
-// --- Variables Dinámicas (Módulo de Mitigación de Riesgo) ---
-double   g_initialBalance;            // Balance al iniciar el EA
-double   g_dynDistance;               // Distancia dinámica calculada
-double   g_dynTP;                     // TP dinámico
-double   g_dynSL;                     // SL dinámico
-double   g_dynTrailingStop;           // Trailing Stop dinámico
-
-bool               g_imbalanceProtectionActive = false; // Estado del Módulo 1
-ENUM_POSITION_TYPE g_minorityType;                      // Lado con menos órdenes (Buy o Sell)
-
-//+------------------------------------------------------------------+
-//| OnInit — Inicialización del EA                                   |
+//| Expert initialization function                                   |
 //+------------------------------------------------------------------+
 int OnInit()
-{
-   // --- Validaciones iniciales se mantienen igual ---
-   if(inpDistance <= 0.0 || inpVolume <= 0.0 || inpATRPeriod <= 0 || inpGridLevels <= 0) return(INIT_PARAMETERS_INCORRECT);
+  {
+   m_symbol.Name(_Symbol);
+   m_symbol.Refresh();
+   m_trade.SetExpertMagicNumber(InpMagicNumber);
    
-   g_tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-   g_digits   = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   string prefix = "Grid_" + IntegerToString(InpMagicNumber);
+   
+   // --- 1. Inicializar Capital Base ---
+   if(GlobalVariableCheck(prefix + "_InitCap"))
+      g_initial_capital = GlobalVariableGet(prefix + "_InitCap");
+   else 
+     {
+      g_initial_capital = AccountInfoDouble(ACCOUNT_BALANCE);
+      if(g_initial_capital <= 0) g_initial_capital = 1000; 
+      GlobalVariableSet(prefix + "_InitCap", g_initial_capital);
+     }
 
-   g_atrHandle = iATR(_Symbol, PERIOD_CURRENT, inpATRPeriod);
-   if(g_atrHandle == INVALID_HANDLE) return(INIT_FAILED);
-   ArraySetAsSeries(g_atrBuffer, true);
+   // --- 2. Inicializar Objetivo en USD ---
+   if(GlobalVariableCheck(prefix + "_TargetUSD"))
+      g_target_profit_usd = GlobalVariableGet(prefix + "_TargetUSD");
+   else 
+     {
+      g_target_profit_usd = NormalizeDouble(g_initial_capital * (InpTargetProfitPercent / 100.0), 2);
+      GlobalVariableSet(prefix + "_TargetUSD", g_target_profit_usd);
+     }
 
-   g_trade.SetExpertMagicNumber(inpMagicNum);
-   g_trade.SetDeviationInPoints(10);
-   g_trade.SetTypeFilling(ORDER_FILLING_FOK);
+   // --- 3. NUEVO: Recuperar Inicio de Ciclo ---
+   if(GlobalVariableCheck(prefix + "_StartTime"))
+      g_cycle_start_time = (datetime)GlobalVariableGet(prefix + "_StartTime");
+   else 
+     {
+      g_cycle_start_time = TimeCurrent();
+      GlobalVariableSet(prefix + "_StartTime", (double)g_cycle_start_time);
+     }
+   
+   // Carga de Handles...
+   // Volatility Breaker: cargar el indicador seleccionado por el usuario
+   if(InpVolatilityThreshold > 0)
+     {
+      if(InpSafetyIndicator == SAFETY_ADX)
+        {
+         h_adx = iADXWilder(_Symbol, PERIOD_CURRENT, 14);
+         if(h_adx == INVALID_HANDLE) { Print("Error al crear handle ADX"); return INIT_FAILED; }
+        }
+      else // SAFETY_ATR
+        {
+         h_atr = iATR(_Symbol, PERIOD_CURRENT, 14);
+         if(h_atr == INVALID_HANDLE) { Print("Error al crear handle ATR (Breaker)"); return INIT_FAILED; }
+        }
+     }
 
-   // --- Inicializar variables dinámicas ---
-   g_initialBalance = AccountInfoDouble(ACCOUNT_BALANCE);
-   g_dynDistance = inpDistance;
-   g_dynTP = inpTP;
-   g_dynSL = inpSL;
-   g_dynTrailingStop = inpTrailingStop;
-
-   Print("ScalpingGrid EA inicializado. Módulo de Mitigación activado.");
+   // ATR para distancia dinámica de grilla (independiente del Breaker)
+   if(InpDistance <= 0)
+     {
+      if(h_atr == INVALID_HANDLE) // Solo crear si no fue creado ya por el Breaker
+        {
+         h_atr = iATR(_Symbol, PERIOD_CURRENT, 14);
+         if(h_atr == INVALID_HANDLE) { Print("Error al crear handle ATR (Distancia)"); return INIT_FAILED; }
+        }
+     }
+     
    return(INIT_SUCCEEDED);
-}
+  }
 
 //+------------------------------------------------------------------+
-//| OnDeinit — Limpieza al remover el EA                             |
+//| Expert deinitialization function                                 |
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
-{
-   if(g_atrHandle != INVALID_HANDLE) IndicatorRelease(g_atrHandle);
-   DeleteAllPendingOrders();
-}
+  {
+   if(h_adx != INVALID_HANDLE) IndicatorRelease(h_adx);
+   if(h_atr != INVALID_HANDLE) IndicatorRelease(h_atr);
+  }
 
 //+------------------------------------------------------------------+
-//| OnTick — Evento principal en cada tick                           |
+//| Expert tick function                                             |
 //+------------------------------------------------------------------+
 void OnTick()
-{
-   if(CopyBuffer(g_atrHandle, 0, 0, 1, g_atrBuffer) <= 0) return;
-   bool isAtrValid = CheckATRFilter(g_atrBuffer[0]);
+  {
+   // Frenamos al AE si está pausado tras completar un ciclo
+   if(g_ea_paused) return; 
+   
+   m_symbol.RefreshRates();
 
-   if(!isAtrValid && inpSL > 0.0)
-   {
+   double current_equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double current_balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   string prefix = "Grid_" + IntegerToString(InpMagicNumber);
+
+ // --- NUEVO PASO A Y B: CÁLCULO DE BENEFICIO TOTALMENTE AISLADO ---
+   double closed_profit = 0;
+   
+   // Sumar ganancia del historial cerrado en ESTE ciclo, ESTE símbolo y ESTE Magic Number
+   if(HistorySelect(g_cycle_start_time, TimeCurrent() + 60)) 
+     {
+      for(int i = 0; i < HistoryDealsTotal(); i++)
+        {
+         ulong deal_ticket = HistoryDealGetTicket(i);
+         if(HistoryDealGetInteger(deal_ticket, DEAL_MAGIC) == InpMagicNumber && 
+            HistoryDealGetString(deal_ticket, DEAL_SYMBOL) == _Symbol)
+           {
+            closed_profit += HistoryDealGetDouble(deal_ticket, DEAL_PROFIT) + 
+                             HistoryDealGetDouble(deal_ticket, DEAL_SWAP) + 
+                             HistoryDealGetDouble(deal_ticket, DEAL_COMMISSION);
+           }
+        }
+     }
+     
+   // Sumar ganancia flotante de ESTE bot
+   double floating_profit = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         // 1. Sumar Ganancia pura y Swap
+         floating_profit += m_position.Profit() + m_position.Swap();
+         
+         // 2. CORRECCIÓN: Sumar Comisiones escaneando los "Deals" exactos de esta posición
+         long pos_id = m_position.Identifier();
+         if(HistorySelectByPosition(pos_id)) // Filtramos el historial solo para esta posición
+           {
+            int deals_total = HistoryDealsTotal();
+            for(int d = 0; d < deals_total; d++)
+              {
+               ulong deal_ticket = HistoryDealGetTicket(d);
+               floating_profit += HistoryDealGetDouble(deal_ticket, DEAL_COMMISSION);
+              }
+           }
+        }
+     }
+     
+   double total_cycle_profit = closed_profit + floating_profit;
+   double X = g_target_profit_usd - total_cycle_profit;
+
+   // --- PASO C: VERIFICAR FIN DE CICLO ---
+   if(X <= 0)
+     {
+      CloseAllPositions();
       DeleteAllPendingOrders();
+      
+      // Reiniciamos todo para el nuevo ciclo
+      g_initial_capital = AccountInfoDouble(ACCOUNT_EQUITY); // Se ajusta al capital total post-ciclo
+      g_target_profit_usd = NormalizeDouble(g_initial_capital * (InpTargetProfitPercent / 100.0), 2);
+      g_cycle_start_time = TimeCurrent(); // Reseteamos el cronómetro
+      
+      GlobalVariableSet(prefix + "_InitCap", g_initial_capital);
+      GlobalVariableSet(prefix + "_TargetUSD", g_target_profit_usd);
+      GlobalVariableSet(prefix + "_StartTime", (double)g_cycle_start_time);
+      
+      string mensaje = "=== CICLO COMPLETADO ===\n" +
+                       "Beneficio Neto: " + DoubleToString(total_cycle_profit, 2) + " USD\n" +
+                       "Nuevo objetivo: " + DoubleToString(g_target_profit_usd, 2) + " USD";
+      Comment(mensaje);
+      Print(mensaje);
       return;
-   }
-
-   int buys = 0, sells = 0;
-   CountPositions(buys, sells);
-
-   // === 1. MÓDULO DE MITIGACIÓN DE RIESGO ===
-   UpdateDrawdownMultiplier();             // Escala parámetros si hay Drawdown
-   ManageImbalanceProtection(buys, sells); // Protege contra desequilibrio extremo
-
-   // === 2. LÓGICA CORE DE GRILLA ===
-   PruneImbalancedOrders(buys, sells);
-   ManageGrid(buys, sells, isAtrValid);
-
-   // === 3. TRAILING STOP ===
-   if(g_dynTrailingStop > 0.0) ManageTrailingStop();
-}
-
-//+------------------------------------------------------------------+
-//| MÓDULO 2: Escalado Adaptativo por Drawdown                       |
-//+------------------------------------------------------------------+
-void UpdateDrawdownMultiplier()
-{
-   // Si el SL es 0 (modo cobertura puro), no aplicamos escalado
-   if (inpSL == 0.0) 
-   {
-      g_dynDistance = inpDistance;
-      g_dynTP = inpTP;
-      g_dynSL = inpSL;
-      g_dynTrailingStop = inpTrailingStop;
-      return;
-   }
-
-   double currentEquity = AccountInfoDouble(ACCOUNT_EQUITY);
-   double drawdownPct = (g_initialBalance - currentEquity) / g_initialBalance;
-
-   // Si la caída es igual o superior al 50%
-   if (drawdownPct >= 0.50)
-   {
-      // Regla de Escalamiento por Tramos (Step Logic) al 10%
-      // Ej: Si DD es 55%, stepDD será 0.50. Si llega al 60%, será 0.60.
-      double stepDD = MathFloor(drawdownPct / 0.10) * 0.10;
-      
-      // Cálculo del multiplicador (M)
-      double M = 1.0 / (1.0 - stepDD);
-
-      // Aplicar multiplicador a los parámetros para NUEVAS operaciones
-      g_dynDistance = inpDistance * M;
-      g_dynTP = inpTP * M;
-      g_dynSL = inpSL * M;
-      g_dynTrailingStop = inpTrailingStop * M;
-   }
-   else
-   {
-      // Escalamiento hacia abajo (Recuperación)
-      // Restablece los parámetros originales inmediatamente
-      g_dynDistance = inpDistance;
-      g_dynTP = inpTP;
-      g_dynSL = inpSL;
-      g_dynTrailingStop = inpTrailingStop;
-   }
-}
-
-//+------------------------------------------------------------------+
-//| MÓDULO 1: Protección por Desequilibrio (Hedging Logic)           |
-//+------------------------------------------------------------------+
-void ManageImbalanceProtection(const int buys, const int sells)
-{
-   bool hasZeroSL = false;
-   double floatingPL = 0.0;
-   int total = PositionsTotal();
-
-   // 1. Recopilar datos de posiciones
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)inpMagicNum) continue;
-      
-      if(PositionGetDouble(POSITION_SL) == 0.0) hasZeroSL = true;
-      floatingPL += PositionGetDouble(POSITION_PROFIT);
-   }
-
-   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
-   int imbalance = MathAbs(buys - sells);
-
-   // 2. Evaluar Condiciones (A, B y C)
-   // A: Alguna orden tiene SL == 0
-   // B: Valor absoluto de P/L es mayor al Equity
-   // C: Desequilibrio mayor a inpMaxImbalance
-   if(hasZeroSL && MathAbs(floatingPL) > equity && imbalance > inpMaxImbalance)
-   {
-      g_imbalanceProtectionActive = true;
-      // Identificar el lado con menor exposición (minoridad)
-      if(buys < sells) g_minorityType = POSITION_TYPE_BUY;
-      else if(sells < buys) g_minorityType = POSITION_TYPE_SELL;
-      else g_imbalanceProtectionActive = false; // Empate, no hay minoría
-   }
-   else
-   {
-      g_imbalanceProtectionActive = false; // Condiciones no se cumplen, desactivar
-   }
-
-   // 3. Ejecutar Acción o Restauración
-   for(int i = 0; i < total; i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)inpMagicNum) continue;
-
-      ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      double currentTP = PositionGetDouble(POSITION_TP);
-      double currentSL = PositionGetDouble(POSITION_SL);
-      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-
-      // Si la protección está activa y la orden pertenece al lado minoritario
-      if(g_imbalanceProtectionActive && posType == g_minorityType)
-      {
-         // Eliminar Take Profit
-         if(currentTP != 0.0)
-         {
-            g_trade.PositionModify(ticket, currentSL, 0.0);
-         }
-         // (El Trailing Stop se detiene directamente dentro de ManageTrailingStop)
-      }
-      else
-      {
-         // PERSISTENCIA: Restaurar el TP si la protección se desactivó o no aplica a este lado
-         if(currentTP == 0.0 && g_dynTP > 0.0)
-         {
-            double expectedTP = 0.0;
-            if(posType == POSITION_TYPE_BUY) expectedTP = NormalizeToTickSize(openPrice + g_dynTP);
-            else if(posType == POSITION_TYPE_SELL) expectedTP = NormalizeToTickSize(openPrice - g_dynTP);
-
-            // Gestión de Errores: Solo modificar si el TP esperado es diferente del actual (evita spam al servidor)
-            if(expectedTP != 0.0 && MathAbs(currentTP - expectedTP) > g_tickSize)
-            {
-               g_trade.PositionModify(ticket, currentSL, expectedTP);
-            }
-         }
-      }
-   }
-}
-
-//+------------------------------------------------------------------+
-//| ManageTrailingStop — Actualizado con Protección y Dinamismo      |
-//+------------------------------------------------------------------+
-void ManageTrailingStop()
-{
-   double trailDistance = g_dynTrailingStop;
-   double stepDistance  = inpTrailingStep;
-
-   int total = PositionsTotal();
-   for(int i = 0; i < total && !IsStopped(); i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)inpMagicNum) continue;
-
-      ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      
-      // BLOQUEO POR PROTECCIÓN: Si está activa la protección para este lado, salta el trailing
-      if(g_imbalanceProtectionActive && posType == g_minorityType) continue;
-
-      double currentSL = PositionGetDouble(POSITION_SL);
-      double currentTP = PositionGetDouble(POSITION_TP);
-      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
-
-      if(posType == POSITION_TYPE_BUY)
-      {
-         double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-         if(bid - openPrice > trailDistance)
-         {
-            double newSL = NormalizeToTickSize(bid - trailDistance);
-            if(newSL > currentSL + stepDistance || currentSL <= 0.0)
-            {
-               g_trade.PositionModify(ticket, newSL, currentTP);
-            }
-         }
-      }
-      else if(posType == POSITION_TYPE_SELL)
-      {
-         double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-         if(openPrice - ask > trailDistance)
-         {
-            double newSL = NormalizeToTickSize(ask + trailDistance);
-            if(newSL < currentSL - stepDistance || currentSL <= 0.0)
-            {
-               g_trade.PositionModify(ticket, newSL, currentTP);
-            }
-         }
-      }
-   }
-}
-
-//+------------------------------------------------------------------+
-//| PlaceGridOrder — Usa variables dinámicas (g_dyn...)              |
-//+------------------------------------------------------------------+
-bool PlaceGridOrder(const ENUM_ORDER_TYPE orderType, const double price)
-{
-   double normalizedPrice = NormalizeToTickSize(price);
-   if(IsGridLevelOccupied(normalizedPrice)) return false; 
-
-   int stopsLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
-   double minDistance = stopsLevel * SymbolInfoDouble(_Symbol, SYMBOL_POINT);
-   double currentAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double currentBid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+     }
+     
+   // 1. Obtener Distancia Dinámica o Fija
+   double current_distance = InpDistance;
+   if(current_distance <= 0) current_distance = GetATRValue();
+   if(current_distance <= 0) return; // Failsafe
    
-   if(orderType == ORDER_TYPE_BUY_LIMIT || orderType == ORDER_TYPE_SELL_STOP)
-   {
-      if(MathAbs(normalizedPrice - currentAsk) <= minDistance) return false; 
-   }
-   else if(orderType == ORDER_TYPE_SELL_LIMIT || orderType == ORDER_TYPE_BUY_STOP)
-   {
-      if(MathAbs(normalizedPrice - currentBid) <= minDistance) return false;
-   }
-
-   double tp = 0.0;
-   double sl = 0.0;
+   // Escudo Institucional de GAP
+   if(ManageGapProtection(current_distance)) return;
    
-   if(orderType == ORDER_TYPE_BUY_LIMIT || orderType == ORDER_TYPE_BUY_STOP)
-   {
-      if(g_dynTP > 0.0) tp = NormalizeToTickSize(normalizedPrice + g_dynTP);
-      if(g_dynSL > 0.0) sl = NormalizeToTickSize(normalizedPrice - g_dynSL);
-   }
-   else if(orderType == ORDER_TYPE_SELL_LIMIT || orderType == ORDER_TYPE_SELL_STOP)
-   {
-      if(g_dynTP > 0.0) tp = NormalizeToTickSize(normalizedPrice - g_dynTP);
-      if(g_dynSL > 0.0) sl = NormalizeToTickSize(normalizedPrice + g_dynSL);
-   }
+   // 2 & 3. Calcular métricas de la grilla
+   int active_buys = 0, pending_buys = 0;
+   int active_sells = 0, pending_sells = 0;
+   CountGrid(active_buys, pending_buys, active_sells, pending_sells);
+   
+   int total_buys = active_buys + pending_buys;
+   int total_sells = active_sells + pending_sells;
+   int diff_buy_sell = total_buys - total_sells;
+   int diff_sell_buy = total_sells - total_buys;
+     
+   // 8. Breaker de Volatilidad (ADX o ATR según InpSafetyIndicator)
+   bool adx_breaker_active = false;  // Nombre conservado para no alterar el resto del flujo
+   if(InpVolatilityThreshold > 0 && (active_buys > 0 || active_sells > 0))
+     {
+      double breaker_val   = 0;
+      bool   threshold_hit = false;
 
-   switch(orderType)
-   {
-      case ORDER_TYPE_BUY_LIMIT: return g_trade.BuyLimit(inpVolume, normalizedPrice, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "ScalpingGrid BuyLimit");
-      case ORDER_TYPE_SELL_LIMIT: return g_trade.SellLimit(inpVolume, normalizedPrice, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "ScalpingGrid SellLimit");
-      case ORDER_TYPE_BUY_STOP: return g_trade.BuyStop(inpVolume, normalizedPrice, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "ScalpingGrid BuyStop");
-      case ORDER_TYPE_SELL_STOP: return g_trade.SellStop(inpVolume, normalizedPrice, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "ScalpingGrid SellStop");
-   }
-   return false;
-}
-
-//+------------------------------------------------------------------+
-//| ModifyGridOrder — Usa variables dinámicas (g_dyn...)             |
-//+------------------------------------------------------------------+
-bool ModifyGridOrder(ulong ticket, ENUM_ORDER_TYPE orderType, double newPrice)
-{
-   double normalizedPrice = NormalizeToTickSize(newPrice);
-   double tp = 0.0;
-   double sl = 0.0;
-
-   if(orderType == ORDER_TYPE_BUY_LIMIT || orderType == ORDER_TYPE_BUY_STOP)
-   {
-      if(g_dynTP > 0.0) tp = NormalizeToTickSize(normalizedPrice + g_dynTP);
-      if(g_dynSL > 0.0) sl = NormalizeToTickSize(normalizedPrice - g_dynSL);
-   }
-   else if(orderType == ORDER_TYPE_SELL_LIMIT || orderType == ORDER_TYPE_SELL_STOP)
-   {
-      if(g_dynTP > 0.0) tp = NormalizeToTickSize(normalizedPrice - g_dynTP);
-      if(g_dynSL > 0.0) sl = NormalizeToTickSize(normalizedPrice + g_dynSL);
-   }
-
-   return g_trade.OrderModify(ticket, normalizedPrice, sl, tp, ORDER_TIME_GTC, 0);
-}
-
-//+------------------------------------------------------------------+
-//| IsGridLevelOccupied — Usa distancia dinámica para la tolerancia  |
-//+------------------------------------------------------------------+
-bool IsGridLevelOccupied(const double price)
-{
-   double tolerance = g_dynDistance * 0.4; // Tolerancia escalada
-
-   int totalOrders = OrdersTotal();
-   for(int i = 0; i < totalOrders && !IsStopped(); i++)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)inpMagicNum) continue;
-      if(MathAbs(OrderGetDouble(ORDER_PRICE_OPEN) - price) <= tolerance) return true;
-   }
-
-   int totalPositions = PositionsTotal();
-   for(int i = 0; i < totalPositions && !IsStopped(); i++)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)inpMagicNum) continue;
-      if(MathAbs(PositionGetDouble(POSITION_PRICE_OPEN) - price) <= tolerance) return true;
-   }
-   return false;
-}
-
-//+------------------------------------------------------------------+
-//| ManageGrid — Usa g_dynDistance para calcular anclajes            |
-//+------------------------------------------------------------------+
-void ManageGrid(const int buys, const int sells, const bool isAtrValid)
-{
-   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   if(ask <= 0.0 || bid <= 0.0) return;
-
-   double anchorAsk = MathCeil(ask / g_dynDistance) * g_dynDistance;
-   double anchorBid = MathFloor(bid / g_dynDistance) * g_dynDistance;
-
-   ENUM_ORDER_TYPE aboveType = (inpOrderType == GRID_LIMIT) ? ORDER_TYPE_SELL_LIMIT : ORDER_TYPE_BUY_STOP;
-   ENUM_ORDER_TYPE belowType = (inpOrderType == GRID_LIMIT) ? ORDER_TYPE_BUY_LIMIT  : ORDER_TYPE_SELL_STOP;
-
-   int allowedBuys = inpGridLevels;
-   int allowedSells = inpGridLevels;
-
-   if(inpSL == 0.0) 
-   {
-      int currentMaxImbalance = isAtrValid ? inpMaxImbalance : 0;
-      allowedSells = (int)MathMax(0, currentMaxImbalance - (sells - buys));
-      allowedBuys  = (int)MathMax(0, currentMaxImbalance - (buys - sells));
-
-      if(allowedBuys > inpGridLevels) allowedBuys = inpGridLevels;
-      if(allowedSells > inpGridLevels) allowedSells = inpGridLevels;
-   }
-
-   int allowedAbove = (aboveType == ORDER_TYPE_SELL_LIMIT || aboveType == ORDER_TYPE_SELL_STOP) ? allowedSells : allowedBuys;
-   int allowedBelow = (aboveType == ORDER_TYPE_SELL_LIMIT || aboveType == ORDER_TYPE_SELL_STOP) ? allowedBuys : allowedSells;
-
-   SyncGridLevels(aboveType, anchorAsk, true, allowedAbove);
-   SyncGridLevels(belowType, anchorBid, false, allowedBelow);
-}
-
-//+------------------------------------------------------------------+
-//| SyncGridLevels — Usa g_dynDistance para espaciado ideal          |
-//+------------------------------------------------------------------+
-void SyncGridLevels(ENUM_ORDER_TYPE orderType, double anchorPrice, bool isAbove, int maxAllowed)
-{
-   double idealPrices[];
-   ArrayResize(idealPrices, maxAllowed);
-   for(int n = 0; n < maxAllowed; n++)
-   {
-      if(isAbove) idealPrices[n] = NormalizeToTickSize(anchorPrice + n * g_dynDistance);
-      else        idealPrices[n] = NormalizeToTickSize(anchorPrice - n * g_dynDistance);
-   }
-
-   bool priceOccupied[];
-   ArrayResize(priceOccupied, maxAllowed);
-   ArrayInitialize(priceOccupied, false);
-
-   for(int n = 0; n < maxAllowed; n++)
-   {
-      if(IsGridLevelOccupied(idealPrices[n])) priceOccupied[n] = true;
-   }
-
-   ulong misplacedTickets[];
-   int misplacedCount = 0;
-
-   int totalOrders = OrdersTotal();
-   for(int i = totalOrders - 1; i >= 0 && !IsStopped(); i--)
-   {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)inpMagicNum) continue;
-      if((ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE) != orderType) continue;
-
-      double orderPrice = OrderGetDouble(ORDER_PRICE_OPEN);
-      bool isIdeal = false;
-      
-      for(int n = 0; n < maxAllowed; n++)
-      {
-         if(MathAbs(orderPrice - idealPrices[n]) <= g_dynDistance * 0.4)
-         {
-            isIdeal = true;
+      switch(InpSafetyIndicator)
+        {
+         case SAFETY_ADX:
+            breaker_val   = GetADXValue();
+            threshold_hit = (breaker_val >= InpVolatilityThreshold);
             break;
-         }
-      }
 
-      if(!isIdeal)
-      {
-         ArrayResize(misplacedTickets, misplacedCount + 1);
-         misplacedTickets[misplacedCount] = ticket;
-         misplacedCount++;
-      }
-   }
+         case SAFETY_ATR:
+            breaker_val   = GetATRValue();
+            threshold_hit = (breaker_val >= InpVolatilityThreshold);
+            break;
 
-   int misplacedIndex = 0;
-   for(int n = 0; n < maxAllowed && !IsStopped(); n++)
-   {
-      if(priceOccupied[n]) continue; 
+         default:
+            threshold_hit = false;
+            break;
+        }
 
-      if(misplacedIndex < misplacedCount)
-      {
-         ModifyGridOrder(misplacedTickets[misplacedIndex], orderType, idealPrices[n]);
-         misplacedIndex++;
-      }
-      else PlaceGridOrder(orderType, idealPrices[n]);
-   }
-}
+      if(threshold_hit)
+        {
+         RemoveAllTP(); // Quitamos TPs para dejar correr o no cerrar prematuramente
+         adx_breaker_active = true;
 
+         // Purga basada SOLO en operaciones ACTIVAS reales
+         if(active_buys == active_sells)
+           {
+            DeleteAllPendingOrders();
+           }
+         else if(active_buys > active_sells)
+           {
+            DeleteOrdersByType(ORDER_TYPE_BUY_STOP);
+           }
+         else if(active_sells > active_buys)
+           {
+            DeleteOrdersByType(ORDER_TYPE_SELL_STOP);
+           }
+        }
+     }
+     
+   // Validar volumen dinámico truncado (Fijado por ciclo)
+   double lot = CalculateVolume();
+   
+   // 4. Ninguna posición abierta o pendiente
+   if(total_buys == 0 && total_sells == 0)
+     {
+      double buy_price = m_symbol.Ask() + (current_distance / 2.0);
+      double sell_price = m_symbol.Bid() - (current_distance / 2.0);
+      
+      m_trade.BuyStop(lot, buy_price, _Symbol, 0, buy_price + current_distance);
+      m_trade.SellStop(lot, sell_price, _Symbol, 0, sell_price - current_distance);
+      return;
+     }
+     
+   // 5. Hay operaciones abiertas o pendientes
+   if(total_buys > 0 || total_sells > 0)
+     {
+      // 5.1 Compras
+      bool can_place_buy = true;
+      if(InpMaxImbalance > 0 && (diff_buy_sell + 1) >= InpMaxImbalance) can_place_buy = false;
+      if(HasOrdersInRange(ORDER_TYPE_BUY_STOP, m_symbol.Bid(), m_symbol.Bid() + (current_distance * 2.0))) can_place_buy = false;
+      
+      // Regla de minoría bajo ADX (Evaluando SOLO activas para evitar Ping-Pong)
+      if(adx_breaker_active && active_buys >= active_sells) can_place_buy = false; 
+      
+      if(can_place_buy)
+        {
+         double p_ask = m_symbol.Ask() + current_distance;
+         double target_tp = adx_breaker_active ? 0 : p_ask + current_distance;
+         m_trade.BuyStop(lot, p_ask, _Symbol, 0, target_tp);
+        }
+        
+      // 5.2 Ventas
+      bool can_place_sell = true;
+      if(InpMaxImbalance > 0 && (diff_sell_buy + 1) >= InpMaxImbalance) can_place_sell = false;
+      if(HasOrdersInRange(ORDER_TYPE_SELL_STOP, m_symbol.Ask() - (current_distance * 2.0), m_symbol.Ask())) can_place_sell = false;
+      
+      // Regla de minoría bajo ADX (Evaluando SOLO activas para evitar Ping-Pong)
+      if(adx_breaker_active && active_sells >= active_buys) can_place_sell = false;
+      
+      if(can_place_sell)
+        {
+         double p_bid = m_symbol.Bid() - current_distance;
+         double target_tp = adx_breaker_active ? 0 : p_bid - current_distance;
+         m_trade.SellStop(lot, p_bid, _Symbol, 0, target_tp);
+        }
+     }
+     
+   // Consideración 2: Imbalance Máximo estructural
+   if(InpMaxImbalance > 0)
+     {
+      if(diff_buy_sell >= InpMaxImbalance) DeleteOrdersByType(ORDER_TYPE_BUY_STOP);
+      if(diff_sell_buy >= InpMaxImbalance) DeleteOrdersByType(ORDER_TYPE_SELL_STOP);
+     }
+     
+   // --- PROTECCIÓN DEL FLUJO ---
+   if(!adx_breaker_active)
+     {
+      // 6 & 7. Gestión de TPs según Imbalance
+      if(InpTPImbalance > 0) ManageImbalanceTPs(diff_buy_sell, diff_sell_buy, current_distance);
+      else ReassignDefaultTPs(current_distance);
+
+      // Consideración 8: Trailing Stop
+      if(InpTrailingStop > 0) ApplyTrailingStopMaxProfit(current_distance, diff_buy_sell, diff_sell_buy);
+     }
+  }
+  
 //+------------------------------------------------------------------+
-//| Funciones de Utilidad                                            |
+//| Funciones de Soporte                                             |
 //+------------------------------------------------------------------+
-bool CheckATRFilter(const double currentATR) {
-   if(inpMinATR <= 0.0 && inpMaxATR <= 0.0) return true;
-   if(inpMinATR > 0.0 && currentATR <= inpMinATR) return false;
-   if(inpMaxATR > 0.0 && currentATR >= inpMaxATR) return false;
-   return true;
-}
+void CountGrid(int &a_buys, int &p_buys, int &a_sells, int &p_sells)
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         if(m_position.PositionType() == POSITION_TYPE_BUY) a_buys++;
+         else if(m_position.PositionType() == POSITION_TYPE_SELL) a_sells++;
+        }
+     }
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(m_order.SelectByIndex(i) && m_order.Symbol() == _Symbol && m_order.Magic() == InpMagicNumber)
+        {
+         if(m_order.OrderType() == ORDER_TYPE_BUY_STOP || m_order.OrderType() == ORDER_TYPE_BUY_LIMIT) p_buys++;
+         else if(m_order.OrderType() == ORDER_TYPE_SELL_STOP || m_order.OrderType() == ORDER_TYPE_SELL_LIMIT) p_sells++;
+        }
+     }
+  }
 
-void CountPositions(int &buys, int &sells) {
-   buys = 0; sells = 0;
-   int total = PositionsTotal();
-   for(int i = 0; i < total && !IsStopped(); i++) {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != (long)inpMagicNum) continue;
-      ENUM_POSITION_TYPE posType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      if(posType == POSITION_TYPE_BUY) buys++;
-      else if(posType == POSITION_TYPE_SELL) sells++;
-   }
-}
+double CalculateVolume()
+  {
+   double min_vol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double vol = InpMinVolume;
+   
+   if(InpDynamicDivisor > 0)
+     {
+      // Volumen establecido al inicio del ciclo
+      double vol_base = (g_initial_capital / InpDynamicDivisor) * min_vol;
+            
+      // Truncamos (MathFloor) al step del bróker
+      vol = MathFloor(vol_base / step) * step;
+     }
+     
+   // Corrección y validación de errores
+   if(vol < min_vol || MathIsValidNumber(vol) == false) vol = InpMinVolume;
+   if(vol < min_vol) vol = min_vol; // Último seguro
+   
+   return vol;
+  }
 
-double NormalizeToTickSize(const double price) {
-   if(g_tickSize <= 0.0) return NormalizeDouble(price, g_digits);
-   return NormalizeDouble(MathRound(price / g_tickSize) * g_tickSize, g_digits);
-}
+bool HasOrdersInRange(ENUM_ORDER_TYPE type, double low_price, double high_price)
+  {
+   // Chequea tanto órdenes pendientes como posiciones activas en el rango
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(m_order.SelectByIndex(i) && m_order.Symbol() == _Symbol && m_order.Magic() == InpMagicNumber)
+        {
+         if(m_order.OrderType() == type && m_order.PriceOpen() >= low_price && m_order.PriceOpen() <= high_price)
+            return true;
+        }
+     }
+   // Para cumplir con "posiciones activas y pendientes", chequeamos posiciones en el rango
+   ENUM_POSITION_TYPE p_type = (type == ORDER_TYPE_BUY_STOP) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         if(m_position.PositionType() == p_type && m_position.PriceOpen() >= low_price && m_position.PriceOpen() <= high_price)
+            return true;
+        }
+     }
+   return false;
+  }
 
-void DeleteAllPendingOrders() {
-   int total = OrdersTotal();
-   for(int i = total - 1; i >= 0 && !IsStopped(); i--) {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)inpMagicNum) continue;
-      g_trade.OrderDelete(ticket);
-   }
-}
+void ManageImbalanceTPs(int diff_buy_sell, int diff_sell_buy, double distance)
+  {
+   double stop_level = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         ulong ticket = m_position.Ticket();
+         double open_price = m_position.PriceOpen();
+         double current_tp = m_position.TakeProfit();
+         double current_sl = m_position.StopLoss();
+         
+         if(m_position.PositionType() == POSITION_TYPE_SELL)
+           {
+            // --- Solo elimina si el parámetro es mayor a 0 ---
+            if(InpTPImbalance > 0 && diff_buy_sell >= InpTPImbalance)
+              {
+               if(current_tp > 0) m_trade.PositionModify(ticket, current_sl, 0); 
+              }
+            else
+              {
+               double target_tp = NormalizeDouble(open_price - distance, _Digits);
+               if(current_sl > 0 && current_sl <= target_tp + stop_level) continue;
+               double current_ask = m_symbol.Ask();
+               if(target_tp > current_ask - stop_level) continue; 
+                 
+               if(current_tp == 0 || MathAbs(current_tp - target_tp) > _Point) 
+                  m_trade.PositionModify(ticket, current_sl, target_tp);
+              }
+           }
+         else if(m_position.PositionType() == POSITION_TYPE_BUY)
+           {
+            // --- Solo elimina si el parámetro es mayor a 0 ---
+            if(InpTPImbalance > 0 && diff_sell_buy >= InpTPImbalance)
+              {
+               if(current_tp > 0) m_trade.PositionModify(ticket, current_sl, 0); 
+              }
+            else
+              {
+               double target_tp = NormalizeDouble(open_price + distance, _Digits);
+               if(current_sl > 0 && current_sl >= target_tp - stop_level) continue;
+               double current_bid = m_symbol.Bid();
+               if(target_tp < current_bid + stop_level) continue; 
+                 
+               if(current_tp == 0 || MathAbs(current_tp - target_tp) > _Point) 
+                  m_trade.PositionModify(ticket, current_sl, target_tp);
+              }
+           }
+        }
+     }
+  }
 
-void CountPendingOrders(int &pendingBuys, int &pendingSells) {
-   pendingBuys = 0; pendingSells = 0;
-   int total = OrdersTotal();
-   for(int i = 0; i < total && !IsStopped(); i++) {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)inpMagicNum) continue;
-      ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
-      if(type == ORDER_TYPE_BUY_LIMIT || type == ORDER_TYPE_BUY_STOP) pendingBuys++;
-      else if(type == ORDER_TYPE_SELL_LIMIT || type == ORDER_TYPE_SELL_STOP) pendingSells++;
-   }
-}
+void ApplyTrailingStopMaxProfit(double ts_distance, int diff_buy_sell, int diff_sell_buy)
+  {
+   double max_profit = -999999;
+   ulong best_ticket = 0;
+   
+   // Encontrar la operación de mayor ganancia
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         // --- NUEVA VALIDACIÓN: Ignorar la clase minoritaria ---
+         if(InpTPImbalance > 0)
+           {
+            // Si las Ventas son minoría, no las consideramos para el Trailing Stop
+            if(m_position.PositionType() == POSITION_TYPE_SELL && diff_buy_sell >= InpTPImbalance) continue;
+            
+            // Si las Compras son minoría, no las consideramos para el Trailing Stop
+            if(m_position.PositionType() == POSITION_TYPE_BUY && diff_sell_buy >= InpTPImbalance) continue;
+           }
+         // ------------------------------------------------------
 
-void PruneImbalancedOrders(const int buys, const int sells) {
-   if(inpSL != 0.0) return;
-   int pendingBuys = 0, pendingSells = 0;
-   CountPendingOrders(pendingBuys, pendingSells);
-   int total = OrdersTotal();
-   for(int i = total - 1; i >= 0 && !IsStopped(); i--) {
-      ulong ticket = OrderGetTicket(i);
-      if(ticket == 0 || OrderGetString(ORDER_SYMBOL) != _Symbol || OrderGetInteger(ORDER_MAGIC) != (long)inpMagicNum) continue;
-      ENUM_ORDER_TYPE type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
-      if(type == ORDER_TYPE_SELL_LIMIT || type == ORDER_TYPE_SELL_STOP) {
-         if((sells + pendingSells) - buys > inpMaxImbalance) {
-            if(g_trade.OrderDelete(ticket)) pendingSells--;
-         }
-      } else if(type == ORDER_TYPE_BUY_LIMIT || type == ORDER_TYPE_BUY_STOP) {
-         if((buys + pendingBuys) - sells > inpMaxImbalance) {
-            if(g_trade.OrderDelete(ticket)) pendingBuys--;
-         }
-      }
-   }
-}
+         if(m_position.Profit() > max_profit)
+           {
+            max_profit = m_position.Profit();
+            best_ticket = m_position.Ticket();
+           }
+        }
+     }
+     
+   // Aplicar Trailing Stop a la operación ganadora
+   if(best_ticket > 0 && m_position.SelectByTicket(best_ticket))
+     {
+      double current_tp = m_position.TakeProfit();
+      double sl = m_position.StopLoss();
+      double stop_level = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+      
+      double new_tp = current_tp; 
+      
+      if(m_position.PositionType() == POSITION_TYPE_BUY)
+        {
+         double new_sl = NormalizeDouble(m_symbol.Bid() - InpTrailingStop, _Digits);
+         
+         if(current_tp > 0 && new_sl >= current_tp - stop_level) 
+           {
+            new_tp = 0; 
+           }
+         
+         if(new_sl > sl && new_sl > m_position.PriceOpen()) 
+            m_trade.PositionModify(best_ticket, new_sl, new_tp);
+        }
+      else if(m_position.PositionType() == POSITION_TYPE_SELL)
+        {
+         double new_sl = NormalizeDouble(m_symbol.Ask() + InpTrailingStop, _Digits);
+         
+         if(current_tp > 0 && new_sl <= current_tp + stop_level) 
+           {
+            new_tp = 0; 
+           }
+         
+         if((sl == 0 || new_sl < sl) && new_sl < m_position.PriceOpen()) 
+            m_trade.PositionModify(best_ticket, new_sl, new_tp);
+        }
+     }
+  }
+
+// --- Utilidades Menores ---
+void RemoveAllTP()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+         if(m_position.TakeProfit() > 0) m_trade.PositionModify(m_position.Ticket(), 0, 0);
+     }
+  }
+
+void ReassignDefaultTPs(double distance) { ManageImbalanceTPs(0, 0, distance); }
+
+void DeleteAllPendingOrders() { DeleteOrdersByType(WRONG_VALUE); }
+
+void DeleteOrdersByType(ENUM_ORDER_TYPE target_type)
+  {
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(m_order.SelectByIndex(i) && m_order.Symbol() == _Symbol && m_order.Magic() == InpMagicNumber)
+        {
+         if(target_type == WRONG_VALUE || m_order.OrderType() == target_type)
+            m_trade.OrderDelete(m_order.Ticket());
+        }
+     }
+  }
+
+void CloseAllPositions()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+         m_trade.PositionClose(m_position.Ticket());
+     }
+  }
+
+double GetADXValue()
+  {
+   double buffer[]; ArraySetAsSeries(buffer, true);
+   if(CopyBuffer(h_adx, 0, 0, 1, buffer) > 0) return buffer[0];
+   return 0;
+  }
+
+double GetATRValue()
+  {
+   double buffer[]; ArraySetAsSeries(buffer, true);
+   if(CopyBuffer(h_atr, 0, 0, 1, buffer) > 0) return buffer[0];
+   return 0;
+  }
+  
+bool IsMarketClosingSoon(int seconds_warning)
+  {
+   datetime current_time = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(current_time, dt);
+   
+   datetime day_start = current_time - (dt.hour * 3600 + dt.min * 60 + dt.sec);
+   
+   // Escanear las sesiones del día actual
+   for(uint i=0; i<5; i++)
+     {
+      datetime start, end;
+      if(SymbolInfoSessionTrade(_Symbol, (ENUM_DAY_OF_WEEK)dt.day_of_week, i, start, end))
+        {
+         datetime session_end_time = day_start + end;
+         int diff = (int)(session_end_time - current_time);
+         
+         // Si estamos dentro del tiempo de advertencia (ej. último minuto)
+         if(diff > 0 && diff <= seconds_warning)
+           {
+            // Verificar si hay una sesión inmediatamente después (mercado continuo como Crypto)
+            bool has_next = false;
+            datetime next_start, next_end;
+            
+            if(SymbolInfoSessionTrade(_Symbol, (ENUM_DAY_OF_WEEK)dt.day_of_week, i+1, next_start, next_end))
+              {
+               if(next_start == end) has_next = true;
+              }
+            else if(end == 86400) // Termina a medianoche, revisamos el día de mañana
+              {
+               ENUM_DAY_OF_WEEK tomorrow = (ENUM_DAY_OF_WEEK)((dt.day_of_week + 1) % 7);
+               if(SymbolInfoSessionTrade(_Symbol, tomorrow, 0, next_start, next_end))
+                 {
+                  if(next_start == 0) has_next = true;
+                 }
+              }
+            
+            if(!has_next) return true; // Es un cierre real con Gap inminente
+           }
+        }
+     }
+   return false;
+  }
+  
+bool ManageGapProtection(double distance)
+  {
+   if(!InpGapProtection) return false; 
+   
+   if(!IsMarketClosingSoon(60)) return false; 
+   
+   static datetime last_exec_time = 0;
+   
+   if(TimeCurrent() - last_exec_time < 300) return true; 
+   
+   last_exec_time = TimeCurrent();
+   Print("=== ALERTA: CIERRE DE MERCADO EN 1 MINUTO. INICIANDO HEDGING DE GAP ===");
+   
+   int a_buys = 0, p_buys = 0, a_sells = 0, p_sells = 0;
+   CountGrid(a_buys, p_buys, a_sells, p_sells);
+   
+   int active_diff = a_buys - a_sells;
+   if(active_diff == 0) return true; // <-- CORREGIDO: Escudo activo, grilla bloqueada
+   
+   ENUM_POSITION_TYPE majority = (active_diff > 0) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+   ENUM_POSITION_TYPE minority = (active_diff > 0) ? POSITION_TYPE_SELL : POSITION_TYPE_BUY;
+   int imbalance = MathAbs(active_diff);
+   
+   if(majority == POSITION_TYPE_BUY) DeleteOrdersByType(ORDER_TYPE_BUY_STOP);
+   else DeleteOrdersByType(ORDER_TYPE_SELL_STOP);
+   
+   // PASO 3: Cerrar mayoritarias con ganancia
+   for(int i = PositionsTotal() - 1; i >= 0 && imbalance > 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         if(m_position.PositionType() == majority && m_position.Profit() > 0)
+           {
+            if(m_trade.PositionClose(m_position.Ticket())) imbalance--;
+           }
+        }
+     }
+     
+   if(imbalance == 0) return true; // <-- CORREGIDO: Escudo activo
+   
+   // PASO 4.1: Cerrar mayoritarias con pérdida leve (<= InpDistance)
+   for(int i = PositionsTotal() - 1; i >= 0 && imbalance > 0; i--)
+     {
+      if(m_position.SelectByIndex(i) && m_position.Symbol() == _Symbol && m_position.Magic() == InpMagicNumber)
+        {
+         if(m_position.PositionType() == majority)
+           {
+            double current_price = (majority == POSITION_TYPE_BUY) ? m_symbol.Bid() : m_symbol.Ask();
+            double open_price = m_position.PriceOpen();
+            double price_diff = MathAbs(open_price - current_price);
+            
+            if(price_diff <= distance)
+              {
+               if(m_trade.PositionClose(m_position.Ticket())) imbalance--;
+              }
+           }
+        }
+     }
+     
+   if(imbalance == 0) return true; // <-- Escudo activo
+   
+   // PASO 4.2: Operar la clase minoritaria a MERCADO hasta lograr equilibrio
+   double lot = CalculateVolume(); 
+   for(int i = 0; i < imbalance; i++)
+     {
+      if(minority == POSITION_TYPE_BUY)
+         m_trade.Buy(lot, _Symbol, m_symbol.Ask(), 0, 0); 
+      else
+         m_trade.Sell(lot, _Symbol, m_symbol.Bid(), 0, 0); 
+     }
+     
+   Print("=== PROTECCIÓN DE GAP COMPLETADA. EQUILIBRIO FORZADO. ===");
+   
+   return true; 
+  }
 //+------------------------------------------------------------------+
